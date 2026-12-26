@@ -84,8 +84,8 @@ const double MPX_DEV_RESPONSE_TIMES[MPX_DEV_RESPONSE_COUNT] = { 0.0, 125e-6, 250
 // 0dBr = power of a sine giving +/-19kHz deviation (ITU-R BS.412), in demodulator units (1.0 = 75kHz)
 #define MPX_POWER_REF           (((19000.0 / MPX_DEVIATION) * (19000.0 / MPX_DEVIATION)) / 2.0)
 
-// One pole DC removal (~3Hz) so a slightly off-centre carrier doesn't affect the measurements
-#define MPX_DC_ALPHA            1e-4f
+// One pole DC removal (~0.3Hz, so that bass near 30Hz keeps its peak level) so a slightly off-centre carrier doesn't affect the measurements
+#define MPX_DC_ALPHA            1e-5f
 
 // Subcarrier levels. 19k and 57k both have a whole number of cycles in this many samples at 192kHz
 #define MPX_TONE_TABLE          384
@@ -133,6 +133,11 @@ struct MPXMeasurements {
     float powerSeconds;     // Seconds integrated in powerDBr (up to 60)
     float peakDevKHz;       // Peak deviation over the last 1s, ignoring a single isolated 50ms window
     float maxDevKHz;        // Highest 1s peak deviation since reset
+    float posPeakKHz;       // Highest positive and negative deviation from the mean carrier over the last 1s
+    float negPeakKHz;       //   (always instant sample peaks of the x4 signal, both as positive numbers)
+    float maxPosKHz;        // Highest of each since reset
+    float maxNegKHz;
+    float carrierHz;        // Mean carrier frequency over the last 1s, relative to the VFO centre
     float pilotKHz;         // 19kHz pilot level (deviation) over the last 1s
     bool pilotPresent;
     float pilotFreqHz;      // Pilot frequency over the last 1s (valid when pilotPresent)
@@ -576,7 +581,9 @@ private:
             peakPos = 0;
             resetDeviation();
             blkSumSq = 0.0;
+            blkSum = 0.0;
             blkCount = 0;
+            dcCount = 0;
             settleBlocks = MPX_SETTLE_BLOCKS;
             pilotI = pilotQ = 0.0;
             pilotCount = 0;
@@ -603,7 +610,9 @@ private:
 
         // Remove DC (a slightly off-centre carrier is not modulation)
         for (int i = 0; i < count; i++) {
-            dcEst += MPX_DC_ALPHA * (data[i] - dcEst);
+            // Plain running mean at the start (fast acquisition), then the slow filter
+            if (dcCount < (int)(1.0f / MPX_DC_ALPHA)) { dcCount++; }
+            dcEst += std::max<float>(MPX_DC_ALPHA, 1.0f / dcCount) * (data[i] - dcEst);
             measX[i] = data[i] - dcEst;
         }
 
@@ -621,7 +630,7 @@ private:
             dev = devY;
         }
 
-        // Peak response time: instant = sample peak, otherwise the integrating detector on the x4 signal
+        // Peak response time: instant = peak of the x4 signal, otherwise the integrating detector on that signal
         int response = devResponse;
         if (response != devResponseActive) {
             devResponseActive = response;
@@ -632,28 +641,29 @@ private:
             devRelease = (float)exp(-1.0 / (MPX_DEV_RELEASE * fsUp));
             devCal = (response > 0) ? sineCalibration(devAttack, devRelease, fsUp) : 1.0f;
         }
-        if (response > 0) { devUp.process(count, dev, devUpBuf); }
+        devUp.process(count, dev, devUpBuf);
 
         for (int i = 0; i < count; i++) {
             float x = measX[i];
             blkSumSq += x * x;
+            blkSum += data[i];   // Before DC removal: its mean is the carrier offset
 
-            if (response > 0 && settleBlocks > 0) {
+            if (settleBlocks > 0) {
                 // Hold the detector at zero while settling after a reset: a transient here (startup, retune,
                 // bandwidth change) would otherwise stay charged through the 1s release and latch a false Max
                 devDetector = 0.0f;
             }
-            else if (response > 0) {
+            else {
                 const float* up = &devUpBuf[i * MPX_DEV_UPSAMPLE];
                 for (int j = 0; j < MPX_DEV_UPSAMPLE; j++) {
+                    winPos = std::max<float>(winPos, up[j]);
+                    winNeg = std::max<float>(winNeg, -up[j]);
                     float v = fabsf(up[j]);
+                    if (response == 0) { devWinPeak = std::max<float>(devWinPeak, v); continue; }
                     if (v > devDetector) { devDetector += devAttack * (v - devDetector); }
                     else { devDetector *= devRelease; }
                 }
-                devWinPeak = std::max<float>(devWinPeak, devDetector * devCal);
-            }
-            else {
-                devWinPeak = std::max<float>(devWinPeak, fabsf(dev[i]));
+                if (response > 0) { devWinPeak = std::max<float>(devWinPeak, devDetector * devCal); }
             }
             if (++devWinCount == MPX_DEV_WINDOW) { finishDeviationWindow(); }
 
@@ -728,6 +738,7 @@ private:
 
     void resetDeviation() {
         devWinPeak = 0.0f;
+        winPos = winNeg = posReading = negReading = posMax = negMax = 0.0f;
         devWinCount = 0;
         devWinPos = 0;
         devWinFill = 0;
@@ -740,20 +751,29 @@ private:
     // the last 20 windows, so a single isolated event such as a noise click doesn't count, while a tone or
     // any excursion repeated in another window reads exactly, at any modulation frequency
     void finishDeviationWindow() {
-        float peak = devWinPeak;
-        devWinPeak = 0.0f;
+        float peak = devWinPeak, pos = winPos, neg = winNeg;
+        devWinPeak = winPos = winNeg = 0.0f;
         devWinCount = 0;
         if (settleBlocks > 0) { return; }   // DC filter still settling after a reset
 
         devWinRing[devWinPos] = peak;
+        posRing[devWinPos] = pos;
+        negRing[devWinPos] = neg;
         devWinPos = (devWinPos + 1) % MPX_DEV_WINDOWS;
         devWinFill = std::min<int>(devWinFill + 1, MPX_DEV_WINDOWS);
+
+        posReading = *std::max_element(posRing, posRing + devWinFill);
+        negReading = *std::max_element(negRing, negRing + devWinFill);
+        posMax = std::max<float>(posMax, posReading);
+        negMax = std::max<float>(negMax, negReading);
 
         float sorted[MPX_DEV_WINDOWS];
         std::copy(devWinRing, devWinRing + devWinFill, sorted);
         std::sort(sorted, sorted + devWinFill, std::greater<float>());
-        if (devWinFill > MPX_DEV_IGNORE) {
-            devReading = sorted[MPX_DEV_IGNORE];
+        // Instant reports the true highest value; the slower responses ignore one isolated window
+        int ignore = (devResponseActive == 0) ? 0 : MPX_DEV_IGNORE;
+        if (devWinFill > ignore) {
+            devReading = sorted[ignore];
             devMax = std::max<float>(devMax, devReading);
         }
         else {
@@ -823,7 +843,9 @@ private:
 
     void finishBlock() {
         double meanSq = blkSumSq / (double)MPX_METER_BLOCK;
+        double carrier = blkSum / (double)MPX_METER_BLOCK;
         blkSumSq = 0.0;
+        blkSum = 0.0;
         blkCount = 0;
 
         float pilotAmp = pilotAmpCount ? (pilotAmpSum / pilotAmpCount) : 0.0f;
@@ -850,6 +872,7 @@ private:
         powerPos = (powerPos + 1) % MPX_POWER_LONG_BLOCKS;
         powerFill = std::min<int>(powerFill + 1, MPX_POWER_LONG_BLOCKS);
 
+        carrierRing[peakPos] = carrier;
         pilotRing[peakPos] = pilotAmp;
         pfreqRing[peakPos] = blkPfreqVec;
         rdsDcRing[peakPos] = rdsDc;
@@ -873,9 +896,10 @@ private:
             longSum += p;
             if (k <= shortCount) { shortSum += p; }
         }
-        double pilotSum = 0.0, rdsDcSum = 0.0, rdsTotSum = 0.0;
+        double carrierSum = 0.0, pilotSum = 0.0, rdsDcSum = 0.0, rdsTotSum = 0.0;
         std::complex<double> pfreqSum = 0.0;
         for (int k = 0; k < peakFill; k++) {
+            carrierSum += carrierRing[k];
             pilotSum += pilotRing[k];
             pfreqSum += pfreqRing[k];
             rdsDcSum += rdsDcRing[k];
@@ -888,6 +912,11 @@ private:
         meas.powerSeconds = (powerFill * MPX_METER_BLOCK) / MPX_SAMPLERATE;
         meas.peakDevKHz = devReading * (MPX_DEVIATION / 1000.0);
         meas.maxDevKHz = devMax * (MPX_DEVIATION / 1000.0);
+        meas.posPeakKHz = posReading * (MPX_DEVIATION / 1000.0);
+        meas.negPeakKHz = negReading * (MPX_DEVIATION / 1000.0);
+        meas.maxPosKHz = posMax * (MPX_DEVIATION / 1000.0);
+        meas.maxNegKHz = negMax * (MPX_DEVIATION / 1000.0);
+        meas.carrierHz = (carrierSum / peakFill) * MPX_DEVIATION;
         meas.pilotKHz = (pilotSum / peakFill) * (MPX_DEVIATION / 1000.0);
         meas.pilotPresent = (meas.pilotKHz >= MPX_PILOT_MIN_KHZ);
         meas.pilotFreqHz = MPX_PILOT_FREQ + std::arg(pfreqSum) * (MPX_SAMPLERATE / MPX_RDS_DECIM) / (2.0 * FL_M_PI * MPX_PFREQ_LAG);
@@ -1060,7 +1089,9 @@ private:
 
     // Measurements (DSP thread only)
     float dcEst = 0.0f;
+    int dcCount = 0;
     double blkSumSq = 0.0;
+    double blkSum = 0.0;
     int blkCount = 0;
     int settleBlocks = MPX_SETTLE_BLOCKS;
     double powerRing[MPX_POWER_LONG_BLOCKS];
@@ -1084,6 +1115,11 @@ private:
     int devWinFill = 0;
     float devReading = 0.0f;
     float devMax = 0.0f;
+    float winPos = 0.0f, winNeg = 0.0f;     // Signed peaks of the current window
+    float posRing[MPX_DEV_WINDOWS];
+    float negRing[MPX_DEV_WINDOWS];
+    float posReading = 0.0f, negReading = 0.0f;
+    float posMax = 0.0f, negMax = 0.0f;
     dsp::tap<float> devUpTaps;
     dsp::multirate::PolyphaseResampler<float> devUp;
     float* devUpBuf;
@@ -1107,6 +1143,7 @@ private:
     double pilotAmpSum = 0.0;
     int pilotAmpCount = 0;
     float pilotRing[MPX_PEAK_BLOCKS];
+    double carrierRing[MPX_PEAK_BLOCKS];
 
     dsp::tap<float> rdsTaps;
     dsp::filter::DecimatingFIR<dsp::complex_t, float> rdsFir;

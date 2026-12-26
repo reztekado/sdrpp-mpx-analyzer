@@ -24,6 +24,7 @@
 #define MPX_DEFAULT_BANDWIDTH   250000.0
 
 #define MPX_METER_FONT_SCALE    1.4f
+#define MPX_CHANNEL_RASTER      100000.0    // FM broadcast channel spacing for the carrier offset
 
 #define MPX_LIMIT_MIN           -6.0f   // Range of the MPX power limit setting (dBr)
 #define MPX_LIMIT_MAX           12.0f
@@ -581,8 +582,8 @@ private:
         if (!showWindow) { return; }
 
         float s = style::uiScale;
-        ImGui::SetNextWindowSize(ImVec2(720.0f * s, 340.0f * s), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 320.0f * s), ImVec2(FLT_MAX, FLT_MAX));
+        ImGui::SetNextWindowSize(ImVec2(720.0f * s, 400.0f * s), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 380.0f * s), ImVec2(FLT_MAX, FLT_MAX));
 
         bool open = true;
         std::string title = "MPX Spectrum (" + name + ")###_mpx_win_" + name;
@@ -731,6 +732,22 @@ private:
         ImGui::SetWindowFontScale(1.0f);
     }
 
+    // Peak deviation on one side of the carrier, with its max hold in the tooltip
+    void signedPeakRow(float width, const char* label, bool valid, float khz, float maxKHz) {
+        if (!valid) {
+            meterRow(width, label, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "--");
+            return;
+        }
+        char buf[64];
+        formatLevel(buf, sizeof(buf), khz, levelPercent, false);
+        bool over = khz > MPX_DEVIATION / 1000.0;
+        meterRow(width, label, over ? ImVec4(1.0f, 0.2f, 0.2f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s", buf);
+        if (ImGui::IsItemHovered()) {
+            formatLevel(buf, sizeof(buf), maxKHz, levelPercent, false);
+            ImGui::SetTooltip("Instant peak over 1 s, from the mean carrier\nMax since reset: %s", buf);
+        }
+    }
+
     void drawMeters(float width) {
         MPXMeasurements meas;
         bool valid = enabled && chain.getMeasurements(meas);
@@ -777,6 +794,27 @@ private:
         }
         else {
             meterRow(width, "Max", dimCol, "%s", noLevel);
+        }
+
+        signedPeakRow(width, "Peak +", valid, meas.posPeakKHz, meas.maxPosKHz);
+        signedPeakRow(width, "Peak -", valid, meas.negPeakKHz, meas.maxNegKHz);
+
+        ImGui::Spacing();
+        ImGui::Separator();
+
+        // Carrier offset from the nominal channel frequency (the nearest 100 kHz)
+        if (valid) {
+            double tuned = getFrequency();
+            double nominal = std::round(tuned / MPX_CHANNEL_RASTER) * MPX_CHANNEL_RASTER;
+            meterRow(width, "Carrier", normalCol, "%+.0f Hz", (tuned - nominal) + meas.carrierHz);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Carrier offset from %.1f MHz, 1 s average\n"
+                                  "Includes the SDR's clock error (1 ppm = %.0f Hz here): calibrate it first",
+                                  nominal / 1e6, nominal / 1e6);
+            }
+        }
+        else {
+            meterRow(width, "Carrier", dimCol, "--");
         }
 
         ImGui::Spacing();

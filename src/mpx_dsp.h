@@ -154,6 +154,8 @@ struct MPXMeasurements {
     float lockSeconds;      // Seconds of data in the lock measurement (up to 5)
 };
 
+#include "mpx_cnr.h"
+
 // FM demodulator -> 192kHz MPX -> (WAV recorder, spectrum analyzer)
 class MPXChain {
 public:
@@ -421,7 +423,8 @@ public:
         eqTaps = dsp::taps::alloc<float>(1);
         eqTaps.taps[0] = 1.0f;
         eq.init(in, eqTaps);
-        demod.init(&eq.out, MPX_DEVIATION, MPX_IF_SAMPLERATE);
+        cnr.init(&eq.out);
+        demod.init(&cnr.out, MPX_DEVIATION, MPX_IF_SAMPLERATE);
         decim.init(&demod.out, decimTaps, (int)(MPX_IF_SAMPLERATE / MPX_SAMPLERATE));
         sink.init(&decim.out, handler, this);
     }
@@ -433,6 +436,7 @@ public:
     void start() {
         if (running) { return; }
         eq.start();
+        cnr.start();
         demod.start();
         decim.start();
         sink.start();
@@ -442,11 +446,17 @@ public:
     void stop() {
         if (!running) { return; }
         eq.stop();
+        cnr.stop();
         demod.stop();
         decim.stop();
         sink.stop();
         running = false;
     }
+
+    // ---- Signal quality ----
+
+    float getCnrDb() const { return cnr.getCnrDb(); }
+    float getSyncAm() const { return cnr.getSyncAm(); }
 
     // ---- Spectrum ----
 
@@ -1051,6 +1061,7 @@ private:
     }
 
     // DSP
+    MPXCnrMeter cnr;
     dsp::tap<float> eqTaps;
     dsp::filter::FIR<dsp::complex_t, float> eq;
     dsp::demod::Quadrature demod;

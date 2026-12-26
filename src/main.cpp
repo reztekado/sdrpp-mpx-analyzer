@@ -24,6 +24,10 @@
 #define MPX_DEFAULT_BANDWIDTH   250000.0
 
 #define MPX_METER_FONT_SCALE    1.4f
+#define MPX_CNR_MIN_BANDWIDTH   340000.0f   // Hz: narrower IF filters limit the CNR reading
+#define MPX_CNR_GOOD            40.0f       // dB: below this, noise visibly raises the peak readings
+#define MPX_MULTIPATH_SYNC_AM   0.02f       // Synchronous AM (RMS) above which echoes visibly disturb the peaks
+#define MPX_MULTIPATH_MIN_BANDWIDTH 240000.0
 #define MPX_CHANNEL_RASTER      100000.0    // FM broadcast channel spacing for the carrier offset
 
 #define MPX_LIMIT_MIN           -6.0f   // Range of the MPX power limit setting (dBr)
@@ -231,6 +235,10 @@ private:
         }
         if (vfo && vfo->getBandwidth() < MPX_WARN_BANDWIDTH) {
             warnings.push_back("Bandwidth below 200 kHz affects the readings");
+        }
+        // Narrower filters add synchronous AM of their own. NAN (no value yet) compares false
+        if (vfo && vfo->getBandwidth() >= MPX_MULTIPATH_MIN_BANDWIDTH && chain.getSyncAm() > MPX_MULTIPATH_SYNC_AM) {
+            warnings.push_back("Multipath: peak readings unreliable");
         }
         return warnings;
     }
@@ -582,8 +590,8 @@ private:
         if (!showWindow) { return; }
 
         float s = style::uiScale;
-        ImGui::SetNextWindowSize(ImVec2(720.0f * s, 400.0f * s), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 380.0f * s), ImVec2(FLT_MAX, FLT_MAX));
+        ImGui::SetNextWindowSize(ImVec2(720.0f * s, 420.0f * s), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 400.0f * s), ImVec2(FLT_MAX, FLT_MAX));
 
         bool open = true;
         std::string title = "MPX Spectrum (" + name + ")###_mpx_win_" + name;
@@ -815,6 +823,23 @@ private:
         }
         else {
             meterRow(width, "Carrier", dimCol, "--");
+        }
+
+        // Signal quality: the peak readings are only reliable on a clean signal. A narrow IF filter turns FM into
+        // amplitude variation that counts as noise, so below full width the value is only a lower limit
+        float cnr = chain.getCnrDb();
+        if (valid && !std::isnan(cnr)) {
+            bool fullWidth = (bandwidth >= MPX_CNR_MIN_BANDWIDTH);
+            ImVec4 col = !fullWidth ? dimCol : (cnr >= MPX_CNR_GOOD) ? normalCol : ImVec4(1.0f, 0.7f, 0.0f, 1.0f);
+            meterRow(width, "CNR", col, fullWidth ? "%.0f dB" : "> %.0f dB", cnr);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Carrier to noise ratio in the IF bandwidth, 1 s\n"
+                                  "Multipath and interference count as noise\nBelow %.0f dB the peak readings are high\n"
+                                  "Set the IF bandwidth to 350 kHz for an accurate value", MPX_CNR_GOOD);
+            }
+        }
+        else {
+            meterRow(width, "CNR", dimCol, "--");
         }
 
         ImGui::Spacing();

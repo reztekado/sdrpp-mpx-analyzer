@@ -831,9 +831,9 @@ private:
         if (valid && !std::isnan(cnr)) {
             bool fullWidth = (bandwidth >= MPX_CNR_MIN_BANDWIDTH);
             ImVec4 col = !fullWidth ? dimCol : (cnr >= MPX_CNR_GOOD) ? normalCol : ImVec4(1.0f, 0.7f, 0.0f, 1.0f);
-            meterRow(width, "CNR", col, fullWidth ? "%.0f dB" : "> %.0f dB", cnr);
+            meterRow(width, "CNR", col, !fullWidth || cnr >= MPX_CNR_CEILING ? "> %.0f dB" : "%.0f dB", cnr);
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Carrier to noise ratio in the IF bandwidth, 1 s\n"
+                ImGui::SetTooltip("Carrier to noise ratio in the IF bandwidth, best of the last 3 s\n"
                                   "Multipath and interference count as noise\nBelow %.0f dB the peak readings are high\n"
                                   "Set the IF bandwidth to 350 kHz for an accurate value", MPX_CNR_GOOD);
             }

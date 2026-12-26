@@ -8,7 +8,11 @@
 // constant envelope, so its variation is noise (or multipath and interference). Independent of modulation.
 // Also the synchronous AM: the envelope variation that follows the instantaneous frequency (multipath). Noise
 // averages out of the mean power per frequency bin, so it is not counted.
+// Loud programme through the IF filter also varies the envelope and reads low, so the CNR shown is the highest
+// 100ms value of the last 3s (the quietest moment), and no higher than MPX_CNR_CEILING.
 // Sits between the equalizer and the demodulator and passes the IQ through unchanged
+#define MPX_CNR_CEILING 45.0f   // dB: anything above is simply a good signal
+
 class MPXCnrMeter : public dsp::Processor<dsp::complex_t, dsp::complex_t> {
     using base_type = dsp::Processor<dsp::complex_t, dsp::complex_t>;
 public:
@@ -19,7 +23,7 @@ public:
         dsp::buffer::free(power);
     }
 
-    // Value of the last 1s block, NAN until there is one. Any thread
+    // NAN until the first 100ms block. Any thread
     float getCnrDb() const { return cnrDb; }
 
     // RMS amplitude variation (fraction of the carrier) of the last 1s block
@@ -31,6 +35,7 @@ public:
             double p = power[i];
             sum2 += p;
             sum4 += p * p;
+            if (++cnrSamples == CNR_BLOCK) { finishCnrBlock(); }
             if (!(i % AM_STEP) && i > 0) {
                 // Instantaneous frequency from the phase step to the previous sample
                 float re = in[i].re * in[i - 1].re + in[i].im * in[i - 1].im;
@@ -55,13 +60,21 @@ public:
     }
 
 private:
-    void finishBlock() {
-        double m2 = sum2 / samples, m4 = sum4 / samples;
+    void finishCnrBlock() {
+        double m2 = sum2 / cnrSamples, m4 = sum4 / cnrSamples;
         double carrier = sqrt(std::max(0.0, 2.0 * m2 * m2 - m4));
         double noise = std::max(m2 - carrier, m2 * 1e-9);
-        cnrDb = 10.0 * log10(std::max(carrier, m2 * 1e-9) / noise);
-        finishSyncAm();
+        ring[ringPos] = 10.0 * log10(std::max(carrier, m2 * 1e-9) / noise);
+        ringPos = (ringPos + 1) % CNR_HOLD;
+        ringFill = std::min<int>(ringFill + 1, CNR_HOLD);
+        cnrDb = std::min<float>(*std::max_element(ring, ring + ringFill), MPX_CNR_CEILING);
         sum2 = sum4 = 0.0;
+        cnrSamples = 0;
+    }
+
+    // Every 1s
+    void finishBlock() {
+        finishSyncAm();
         samples = 0;
     }
 
@@ -84,6 +97,8 @@ private:
         syncAm = 0.5 * sqrt(var / std::max(n, 1));   // Power variation is twice the amplitude variation
     }
 
+    static constexpr int CNR_BLOCK = (int)(MPX_IF_SAMPLERATE / 10);
+    static constexpr int CNR_HOLD = 30;
     static constexpr int AM_STEP = 4;          // Every 4th sample is enough for the statistics
     static constexpr int AM_BINS = 32;
     static constexpr float AM_SPAN = 100000.0f; // Hz each side of the carrier
@@ -93,6 +108,8 @@ private:
     int binCount[AM_BINS] = {};
     std::atomic<float> syncAm = NAN;
     double sum2 = 0.0, sum4 = 0.0;
+    float ring[CNR_HOLD];
+    int ringPos = 0, ringFill = 0, cnrSamples = 0;
     int samples = 0;
     std::atomic<float> cnrDb = NAN;
 };

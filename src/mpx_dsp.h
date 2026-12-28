@@ -46,9 +46,10 @@
 #define MPX_EQ_TAPS         401
 #define MPX_EQ_PROBE_SECONDS 0.08   // Probe signal length (filters settle in a few ms)
 
-#define MPX_FFT_SIZE        4096
-#define MPX_FFT_BINS        ((MPX_FFT_SIZE / 2) + 1)
-#define MPX_FFT_HOP         (MPX_FFT_SIZE / 2)
+// Selectable spectrum FFT sizes, 50% overlap
+#define MPX_FFT_SIZE_COUNT  3
+#define MPX_FFT_MAX_SIZE    16384
+static constexpr int MPX_FFT_SIZES[MPX_FFT_SIZE_COUNT] = { 4096, 8192, MPX_FFT_MAX_SIZE };
 
 // Split recordings before the 4GiB limit of the 32bit WAV size fields
 #define MPX_MAX_WAV_BYTES   4000000000ULL
@@ -138,9 +139,13 @@ struct MPXMeasurements {
     float maxPosKHz;        // Highest of each since reset
     float maxNegKHz;
     float carrierHz;        // Mean carrier frequency over the last 1s, relative to the VFO centre
+    float carrierAvgHz;     // The same, averaged since the last reset
+    float carrierAvgSeconds; // Time in that average
     float pilotKHz;         // 19kHz pilot level (deviation) over the last 1s
     bool pilotPresent;
     float pilotFreqHz;      // Pilot frequency over the last 1s (valid when pilotPresent)
+    float demodLKHz;        // Peaks of the decoded L and R over the last 1s (instant, no de-emphasis)
+    float demodRKHz;
     float rdsKHz;           // RDS level (peak deviation, from noise corrected RMS) over the last 1s
     bool rdsPresent;        // Strong enough for the 1s level
     bool rdsWeak;           // Weak: rdsKHz is a 5s estimate, within about rdsUncertaintyPct
@@ -155,30 +160,31 @@ struct MPXMeasurements {
 };
 
 #include "mpx_cnr.h"
+#include "mpx_stereo.h"
 
 // FM demodulator -> 192kHz MPX -> (WAV recorder, spectrum analyzer)
 class MPXChain {
 public:
+    MPXStereo stereo;       // Stereo decoder and scope history
+
     MPXChain() {
-        // Window, normalized so that a full scale (+/-1.0 = 75kHz deviation) sine reads 0dB
-        window.resize(MPX_FFT_SIZE);
-        double sum = 0.0;
-        for (int i = 0; i < MPX_FFT_SIZE; i++) {
-            window[i] = dsp::window::blackmanHarris(i, MPX_FFT_SIZE);
-            sum += window[i];
+        // All plans are made here: FFTW's planner isn't thread safe, so not on the DSP thread
+        fftIn = (float*)fftwf_malloc(MPX_FFT_MAX_SIZE * sizeof(float));
+        fftOut = (fftwf_complex*)fftwf_malloc((MPX_FFT_MAX_SIZE / 2 + 1) * sizeof(fftwf_complex));
+        for (int s = 0; s < MPX_FFT_SIZE_COUNT; s++) {
+            // Window, normalized so that a full scale (+/-1.0 = 75kHz deviation) sine reads 0dB
+            int size = MPX_FFT_SIZES[s];
+            windows[s].resize(size);
+            double sum = 0.0;
+            for (int i = 0; i < size; i++) {
+                windows[s][i] = dsp::window::blackmanHarris(i, size);
+                sum += windows[s][i];
+            }
+            float norm = 2.0f / sum;
+            for (auto& w : windows[s]) { w *= norm; }
+            plans[s] = fftwf_plan_dft_r2c_1d(size, fftIn, fftOut, FFTW_ESTIMATE);
         }
-        float norm = 2.0f / sum;
-        for (auto& w : window) { w *= norm; }
-
-        frame.resize(MPX_FFT_SIZE, 0.0f);
-        avgSpec.resize(MPX_FFT_BINS, 0.0f);
-        peakSpec.resize(MPX_FFT_BINS, 0.0f);
-        outAvg.resize(MPX_FFT_BINS, 0.0f);
-        outPeak.resize(MPX_FFT_BINS, 0.0f);
-
-        fftIn = (float*)fftwf_malloc(MPX_FFT_SIZE * sizeof(float));
-        fftOut = (fftwf_complex*)fftwf_malloc(MPX_FFT_BINS * sizeof(fftwf_complex));
-        plan = fftwf_plan_dft_r2c_1d(MPX_FFT_SIZE, fftIn, fftOut, FFTW_ESTIMATE);
+        frame.resize(MPX_FFT_MAX_SIZE, 0.0f);
 
         decimTaps = designDecimTaps();
 
@@ -235,7 +241,7 @@ public:
     ~MPXChain() {
         stop();
         stopRecording();
-        fftwf_destroy_plan(plan);
+        for (auto& p : plans) { fftwf_destroy_plan(p); }
         fftwf_free(fftIn);
         fftwf_free(fftOut);
         dsp::taps::free(decimTaps);
@@ -460,16 +466,21 @@ public:
 
     // ---- Spectrum ----
 
-    // Exponential averaging over roughly `frames` FFT frames (1 = no averaging)
-    void setAveraging(int frames) {
-        avgAlpha = 1.0f / (float)std::max<int>(frames, 1);
+    // Time constant of the exponential averaging (0 = none), independent of the FFT size
+    void setAveraging(int ms) {
+        avgTime = std::max<int>(ms, 0) / 1000.0f;
+    }
+
+    // Index into MPX_FFT_SIZES
+    void setFftSize(int index) {
+        fftSizeIndex = std::clamp<int>(index, 0, MPX_FFT_SIZE_COUNT - 1);
     }
 
     void resetPeak() {
         peakReset = true;
     }
 
-    // Copies the latest linear power spectra (MPX_FFT_BINS each). Returns false if nothing computed yet
+    // Copies the latest linear power spectra (FFT size / 2 + 1 bins each). Returns false if nothing computed yet
     bool getSpectrum(std::vector<float>& avg, std::vector<float>& peak) {
         std::lock_guard<std::mutex> lck(specMtx);
         if (!specValid) { return false; }
@@ -594,6 +605,9 @@ private:
             blkSum = 0.0;
             blkCount = 0;
             dcCount = 0;
+            carrierTotal = 0.0;
+            carrierBlocks = 0;
+            hasPilot = false;
             settleBlocks = MPX_SETTLE_BLOCKS;
             pilotI = pilotQ = 0.0;
             pilotCount = 0;
@@ -625,6 +639,8 @@ private:
             dcEst += std::max<float>(MPX_DC_ALPHA, 1.0f / dcCount) * (data[i] - dcEst);
             measX[i] = data[i] - dcEst;
         }
+
+        stereo.process(measX, count, hasPilot);
 
         // Deviation is measured on the full band, or optionally band limited to 60kHz to keep most of the
         // receiver noise out of the peak. Switching starts the deviation readings afresh
@@ -853,6 +869,7 @@ private:
 
     void finishBlock() {
         double meanSq = blkSumSq / (double)MPX_METER_BLOCK;
+        stereo.takePeaks(blkL, blkR);
         double carrier = blkSum / (double)MPX_METER_BLOCK;
         blkSumSq = 0.0;
         blkSum = 0.0;
@@ -883,6 +900,10 @@ private:
         powerFill = std::min<int>(powerFill + 1, MPX_POWER_LONG_BLOCKS);
 
         carrierRing[peakPos] = carrier;
+        lRing[peakPos] = blkL;
+        rRing[peakPos] = blkR;
+        carrierTotal += carrier;
+        carrierBlocks++;
         pilotRing[peakPos] = pilotAmp;
         pfreqRing[peakPos] = blkPfreqVec;
         rdsDcRing[peakPos] = rdsDc;
@@ -927,8 +948,13 @@ private:
         meas.maxPosKHz = posMax * (MPX_DEVIATION / 1000.0);
         meas.maxNegKHz = negMax * (MPX_DEVIATION / 1000.0);
         meas.carrierHz = (carrierSum / peakFill) * MPX_DEVIATION;
+        meas.carrierAvgHz = (carrierTotal / carrierBlocks) * MPX_DEVIATION;
+        meas.carrierAvgSeconds = carrierBlocks * (double)MPX_METER_BLOCK / MPX_SAMPLERATE;
         meas.pilotKHz = (pilotSum / peakFill) * (MPX_DEVIATION / 1000.0);
         meas.pilotPresent = (meas.pilotKHz >= MPX_PILOT_MIN_KHZ);
+        hasPilot = meas.pilotPresent;
+        meas.demodLKHz = *std::max_element(lRing, lRing + peakFill) * (MPX_DEVIATION / 1000.0);
+        meas.demodRKHz = *std::max_element(rRing, rRing + peakFill) * (MPX_DEVIATION / 1000.0);
         meas.pilotFreqHz = MPX_PILOT_FREQ + std::arg(pfreqSum) * (MPX_SAMPLERATE / MPX_RDS_DECIM) / (2.0 * FL_M_PI * MPX_PFREQ_LAG);
 
         // RDS: split the band power into signal and noise using how much of each falls close to 57kHz:
@@ -1020,34 +1046,43 @@ private:
     }
 
     void analyze(float* data, int count) {
-        if (spectrumReset.exchange(false)) {
+        // A new size starts a new average and peak hold
+        int index = fftSizeIndex;
+        if (spectrumReset.exchange(false) || MPX_FFT_SIZES[index] != fftSize) {
+            sizeIndex = index;
+            fftSize = MPX_FFT_SIZES[index];
             framePos = 0;
             firstFrame = true;
         }
 
         while (count > 0) {
-            int n = std::min<int>(count, MPX_FFT_SIZE - framePos);
+            int n = std::min<int>(count, fftSize - framePos);
             memcpy(&frame[framePos], data, n * sizeof(float));
             framePos += n;
             data += n;
             count -= n;
 
-            if (framePos < MPX_FFT_SIZE) { break; }
+            if (framePos < fftSize) { break; }
             computeFrame();
 
             // 50% overlap
-            memmove(&frame[0], &frame[MPX_FFT_HOP], (MPX_FFT_SIZE - MPX_FFT_HOP) * sizeof(float));
-            framePos = MPX_FFT_SIZE - MPX_FFT_HOP;
+            memmove(&frame[0], &frame[fftSize / 2], (fftSize / 2) * sizeof(float));
+            framePos = fftSize / 2;
         }
     }
 
     void computeFrame() {
-        for (int i = 0; i < MPX_FFT_SIZE; i++) { fftIn[i] = frame[i] * window[i]; }
-        fftwf_execute(plan);
+        for (int i = 0; i < fftSize; i++) { fftIn[i] = frame[i] * windows[sizeIndex][i]; }
+        fftwf_execute(plans[sizeIndex]);
 
-        float alpha = avgAlpha;
+        const int bins = fftSize / 2 + 1;
+        avgSpec.resize(bins);
+        peakSpec.resize(bins);
+        float time = avgTime;
+        float hop = (fftSize / 2) / MPX_SAMPLERATE;
+        float alpha = (time > 0.0f) ? 1.0f - expf(-hop / time) : 1.0f;
         bool resetPk = peakReset.exchange(false);
-        for (int i = 0; i < MPX_FFT_BINS; i++) {
+        for (int i = 0; i < bins; i++) {
             float p = (fftOut[i][0] * fftOut[i][0]) + (fftOut[i][1] * fftOut[i][1]);
             avgSpec[i] = firstFrame ? p : (avgSpec[i] + alpha * (p - avgSpec[i]));
             peakSpec[i] = (firstFrame || resetPk) ? p : std::max<float>(peakSpec[i], p);
@@ -1055,8 +1090,8 @@ private:
         firstFrame = false;
 
         std::lock_guard<std::mutex> lck(specMtx);
-        memcpy(outAvg.data(), avgSpec.data(), MPX_FFT_BINS * sizeof(float));
-        memcpy(outPeak.data(), peakSpec.data(), MPX_FFT_BINS * sizeof(float));
+        outAvg = avgSpec;
+        outPeak = peakSpec;
         specValid = true;
     }
 
@@ -1084,16 +1119,19 @@ private:
     int bytesPerSample = 4;
 
     // Spectrum (DSP thread only)
-    std::vector<float> window;
+    std::vector<float> windows[MPX_FFT_SIZE_COUNT];
     std::vector<float> frame;
     int framePos = 0;
     float* fftIn;
     fftwf_complex* fftOut;
-    fftwf_plan plan;
+    fftwf_plan plans[MPX_FFT_SIZE_COUNT];
+    int fftSize = 0;        // Size in use, DSP thread only
+    int sizeIndex = 0;
+    std::atomic<int> fftSizeIndex = 1;
     std::vector<float> avgSpec;
     std::vector<float> peakSpec;
     bool firstFrame = true;
-    std::atomic<float> avgAlpha = 0.1f;
+    std::atomic<float> avgTime = 0.1f;
     std::atomic<bool> peakReset = false;
     std::atomic<bool> spectrumReset = false;
     std::atomic<bool> analysisOn = true;
@@ -1155,6 +1193,12 @@ private:
     int pilotAmpCount = 0;
     float pilotRing[MPX_PEAK_BLOCKS];
     double carrierRing[MPX_PEAK_BLOCKS];
+    float lRing[MPX_PEAK_BLOCKS];
+    float rRing[MPX_PEAK_BLOCKS];
+    float blkL = 0.0f, blkR = 0.0f;
+    bool hasPilot = false;
+    double carrierTotal = 0.0;
+    uint64_t carrierBlocks = 0;
 
     dsp::tap<float> rdsTaps;
     dsp::filter::DecimatingFIR<dsp::complex_t, float> rdsFir;

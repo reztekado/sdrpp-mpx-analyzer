@@ -16,6 +16,7 @@
 #include <dsp/multirate/rational_resampler.h>
 #include <radio_interface.h>
 #include "mpx_dsp.h"
+#include "mpx_phosphor.h"
 
 #define CONCAT(a, b) ((std::string(a) + b).c_str())
 
@@ -28,6 +29,7 @@
 #define MPX_CNR_GOOD            40.0f       // dB: below this, noise visibly raises the peak readings
 #define MPX_MULTIPATH_SYNC_AM   0.02f       // Synchronous AM (RMS) above which echoes visibly disturb the peaks
 #define MPX_MULTIPATH_MIN_BANDWIDTH 240000.0
+#define MPX_SCOPE_TIMES         6
 #define MPX_CHANNEL_RASTER      100000.0    // FM broadcast channel spacing for the carrier offset
 
 #define MPX_LIMIT_MIN           -6.0f   // Range of the MPX power limit setting (dBr)
@@ -64,6 +66,7 @@ const MPXMarker MPX_MARKERS[] = {
     { 38000.0, "38k" },
     { 57000.0, "RDS" },
     { 67000.0, "SCA" },
+    { 76000.0, "SCA" },
     { 92000.0, "SCA" }
 };
 
@@ -83,8 +86,9 @@ public:
         // Create the VFO and DSP chain
         vfo = createVFO();
         chain.init(vfo->output);
-        chain.setAveraging(avgFrames);
-        chain.setAnalysis(showWindow);
+        chain.setAveraging(avgMs);
+        chain.setFftSize(fftSizeIndex);
+        chain.setAnalysis(showWindow || showScope);
         chain.setDeviationBandLimited(devBandLimited);
         chain.setDeviationResponse(devResponseId);
         chain.start();
@@ -153,7 +157,12 @@ private:
         if (conf.contains("followVfo")) { followName = conf["followVfo"]; }
         if (conf.contains("bandwidth")) { bandwidth = conf["bandwidth"]; }
         if (conf.contains("showWindow")) { showWindow = conf["showWindow"]; }
-        if (conf.contains("avgFrames")) { avgFrames = conf["avgFrames"]; }
+        if (conf.contains("showScope")) { showScope = conf["showScope"]; }
+        if (conf.contains("scopeSignal")) { scopeSignal = std::clamp<int>(conf["scopeSignal"], 0, 4); }
+        if (conf.contains("scopePersist")) { scopePersist = std::clamp<int>(conf["scopePersist"], 0, 4); }
+        if (conf.contains("scopeTime")) { scopeTime = std::clamp<int>(conf["scopeTime"], 0, MPX_SCOPE_TIMES - 1); }
+        if (conf.contains("avgMs")) { avgMs = conf["avgMs"]; }
+        if (conf.contains("fftSize")) { fftSizeIndex = std::clamp<int>(conf["fftSize"], 0, MPX_FFT_SIZE_COUNT - 1); }
         if (conf.contains("maxFreq")) { maxFreq = conf["maxFreq"]; }
         if (conf.contains("dbMin")) { dbMin = conf["dbMin"]; }
         if (conf.contains("dbMax")) { dbMax = conf["dbMax"]; }
@@ -413,15 +422,25 @@ private:
         }
 
         // Display
+        if (ImGui::Checkbox(CONCAT("Show MPX scope##_mpx_scope_", _this->name), &_this->showScope)) {
+            _this->saveSetting("showScope", _this->showScope);
+        }
         if (ImGui::Checkbox(CONCAT("Show MPX window##_mpx_show_", _this->name), &_this->showWindow)) {
             _this->saveSetting("showWindow", _this->showWindow);
         }
 
+        ImGui::LeftLabel("FFT size");
+        ImGui::FillWidth();
+        if (ImGui::Combo(CONCAT("##_mpx_fft_", _this->name), &_this->fftSizeIndex, "4096\0" "8192\0" "16384\0")) {
+            _this->chain.setFftSize(_this->fftSizeIndex);
+            _this->saveSetting("fftSize", _this->fftSizeIndex);
+        }
+
         ImGui::LeftLabel("Averaging");
         ImGui::FillWidth();
-        if (ImGui::SliderInt(CONCAT("##_mpx_avg_", _this->name), &_this->avgFrames, 1, 100)) {
-            _this->chain.setAveraging(_this->avgFrames);
-            _this->saveSetting("avgFrames", _this->avgFrames);
+        if (ImGui::SliderInt(CONCAT("##_mpx_avg_", _this->name), &_this->avgMs, 0, 2000, "%d ms")) {
+            _this->chain.setAveraging(_this->avgMs);
+            _this->saveSetting("avgMs", _this->avgMs);
         }
 
         ImGui::LeftLabel("Max Freq");
@@ -565,8 +584,9 @@ private:
         _this->checkRetune();
 
         // Only compute the spectrum and measurements while the popup is open
-        _this->chain.setAnalysis(_this->showWindow);
+        _this->chain.setAnalysis(_this->showWindow || _this->showScope);
         _this->drawWindow();
+        _this->drawScope();
     }
 
     static void inputProcess(ImGui::WaterFall::InputHandlerArgs args, void* ctx) {
@@ -582,7 +602,133 @@ private:
             _this->mouseCaptured = false;
         }
 
+        inside = inside || (_this->showScope && mouse.x >= _this->scopeMin.x && mouse.y >= _this->scopeMin.y && mouse.x < _this->scopeMax.x && mouse.y < _this->scopeMax.y);
         if (inside || _this->mouseCaptured) { gui::waterfall.inputHandled = true; }
+    }
+
+    void scopeReadout(const char* label, bool valid, float khz, float limit) {
+        char buf[64] = "--";
+        if (valid) { formatLevel(buf, sizeof(buf), khz, levelPercent, false); }
+        ImVec4 col = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+        if (valid && khz > limit) { col = ImVec4(1.0f, 0.7f, 0.0f, 1.0f); }
+        if (valid && khz > MPX_DEVIATION / 1000.0) { col = ImVec4(1.0f, 0.2f, 0.2f, 1.0f); }
+        ImGui::TextColored(col, "%s %s", label, buf);
+        ImGui::SameLine(0.0f, 20.0f * style::uiScale);
+    }
+
+    void drawScope() {
+        if (!showScope) { return; }
+        float s = style::uiScale;
+        ImGui::SetNextWindowSize(ImVec2(720.0f * s, 300.0f * s), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(560.0f * s, 200.0f * s), ImVec2(FLT_MAX, FLT_MAX));
+        bool open = true;
+        std::string title = "MPX Scope (" + name + ")###_mpx_scope_win_" + name;
+        if (ImGui::Begin(title.c_str(), &open, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::SetNextItemWidth(90.0f * s);
+            if (ImGui::Combo(CONCAT("##_mpx_sig_", name), &scopeSignal, "MPX\0L\0R\0L+R\0L-R\0")) { saveSetting("scopeSignal", scopeSignal); }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(100.0f * s);
+            if (ImGui::Combo(CONCAT("##_mpx_time_", name), &scopeTime, "0.2 ms\0" "1 ms\0" "5 ms\0" "10 ms\0" "50 ms\0" "100 ms\0")) { saveSetting("scopeTime", scopeTime); }
+            ImGui::SameLine();
+            ImGui::Checkbox(CONCAT("Hold##_mpx_hold_", name), &scopeHold);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(110.0f * s);
+            if (ImGui::Combo(CONCAT("Persistence##_mpx_persist_", name), &scopePersist, "Off\0" "0.1 s\0" "0.3 s\0" "1 s\0" "Infinite\0")) {
+                phosphor.clear();
+                saveSetting("scopePersist", scopePersist);
+            }
+
+            MPXMeasurements meas;
+            bool valid = chain.getMeasurements(meas);
+            float full = MPX_DEVIATION / 1000.0;
+            float audioMax = full - ((valid && meas.pilotPresent) ? meas.pilotKHz : 0.0f) + 0.05f;
+            scopeReadout("+ Mod", valid, meas.posPeakKHz, full);
+            scopeReadout("- Mod", valid, meas.negPeakKHz, full);
+            scopeReadout("L", valid, meas.demodLKHz, audioMax);
+            scopeReadout("R", valid, meas.demodRKHz, audioMax);
+            ImGui::NewLine();
+            drawScopeTrace();
+        }
+        scopeMin = ImGui::GetWindowPos();
+        scopeMax = ImVec2(scopeMin.x + ImGui::GetWindowWidth(), scopeMin.y + ImGui::GetWindowHeight());
+        ImGui::End();
+        if (!open) {
+            showScope = false;
+            saveSetting("showScope", showScope);
+        }
+    }
+
+    void drawScopeTrace() {
+        const float times[MPX_SCOPE_TIMES] = { 0.0002f, 0.001f, 0.005f, 0.01f, 0.05f, 0.1f };
+        const float range = 1.25f;   // +/- full scale, 1.0 = 75kHz
+
+        ImVec2 size = ImGui::GetContentRegionAvail();
+        if (size.x < 10.0f || size.y < 10.0f) { return; }
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImVec2 p1(p0.x + size.x, p0.y + size.y);
+        ImGui::InvisibleButton(CONCAT("##_mpx_trace_", name), size);
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) { scopeHold = !scopeHold; }
+
+        // Cells of 2 x 2 pixels or more keep the drawing light
+        int cols = std::clamp<int>((int)(size.x / 2.0f), 1, 600);
+        phosphor.resize(cols, std::clamp<int>((int)(size.y / 2.0f), 1, 200));
+        if (scopeSignal != heldSignal || scopeTime != heldTime) { phosphor.clear(); }
+        bool update = !scopeHold || scopeSignal != heldSignal || scopeTime != heldTime;
+
+        // Fetch twice the time base and start at a rising zero crossing, for a steady picture
+        int want = (int)(MPXStereo::scopeRate(scopeSignal) * times[scopeTime]);
+        if (update) {
+            scopeData.resize(2 * want);
+            chain.stereo.getScope(scopeSignal, scopeData);
+            int start = std::max<int>(0, (int)scopeData.size() - want);
+            for (int i = start; i > 0; i--) {
+                if (scopeData[i - 1] < 0.0f && scopeData[i] >= 0.0f) { start = i; break; }
+            }
+            heldSignal = scopeSignal;
+            heldTime = scopeTime;
+
+            // Time until a trace is invisible. 0 = off, negative = never
+            const float persist[] = { 0.0f, 0.1f, 0.3f, 1.0f, -1.0f };
+            float t = persist[scopePersist];
+            if (t >= 0.0f) { phosphor.fade((t > 0.0f) ? expf(-2.8f * ImGui::GetIO().DeltaTime / t) : 0.0f); }
+
+            // Each column covers the signal's range over its time, interpolated between samples
+            int count = std::min<int>(want, (int)scopeData.size() - start);
+            if (count >= 2) {
+                const float* d = scopeData.data() + start;
+                auto at = [&](double pos) {
+                    int i = std::min<int>((int)pos, count - 2);
+                    return d[i] + (float)(pos - i) * (d[i + 1] - d[i]);
+                };
+                auto toScreen = [&](float v) { return 0.5f - 0.5f * v / range; };
+                double step = (double)(count - 1) / cols;
+                for (int x = 0; x < cols; x++) {
+                    double t0 = x * step, t1 = (x + 1) * step;
+                    float lo = std::min(at(t0), at(t1)), hi = std::max(at(t0), at(t1));
+                    for (int i = (int)t0 + 1; i < t1 && i < count; i++) {
+                        lo = std::min(lo, d[i]);
+                        hi = std::max(hi, d[i]);
+                    }
+                    phosphor.light(x, toScreen(hi), toScreen(lo));
+                }
+            }
+        }
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 255));
+        float mid = (p0.y + p1.y) * 0.5f;
+        auto toY = [&](float v) { return mid - std::clamp(v / range, -1.0f, 1.0f) * size.y * 0.5f; };
+        for (float v : { -1.0f, -0.5f, 0.0f, 0.5f, 1.0f }) {
+            dl->AddLine(ImVec2(p0.x, toY(v)), ImVec2(p1.x, toY(v)), (fabsf(v) == 1.0f) ? IM_COL32(200, 60, 60, 200) : IM_COL32(80, 80, 80, 255));
+            char label[16];
+            snprintf(label, sizeof(label), levelPercent ? "%.0f%%" : "%.1fk", v * (levelPercent ? 100.0f : 75.0f));
+            dl->AddText(ImVec2(p0.x + 3.0f, toY(v) - ImGui::GetTextLineHeight()), IM_COL32(150, 150, 150, 255), label);
+        }
+        // Red beyond +/-100%
+        phosphor.draw(dl, p0, size, [&](float y) {
+            return (fabsf(1.0f - 2.0f * y) * range > 1.0f) ? IM_COL32(255, 60, 60, 255) : IM_COL32(60, 200, 255, 255);
+        });
+        if (scopeHold) { dl->AddText(ImVec2(p1.x - 45.0f * style::uiScale, p0.y + 3.0f), IM_COL32(255, 180, 0, 255), "HOLD"); }
     }
 
     void drawWindow() {
@@ -590,8 +736,8 @@ private:
         if (!showWindow) { return; }
 
         float s = style::uiScale;
-        ImGui::SetNextWindowSize(ImVec2(720.0f * s, 420.0f * s), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 400.0f * s), ImVec2(FLT_MAX, FLT_MAX));
+        ImGui::SetNextWindowSize(ImVec2(720.0f * s, 440.0f * s), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 420.0f * s), ImVec2(FLT_MAX, FLT_MAX));
 
         bool open = true;
         std::string title = "MPX Spectrum (" + name + ")###_mpx_win_" + name;
@@ -705,7 +851,7 @@ private:
         ImGui::SetWindowFontScale(MPX_METER_FONT_SCALE);
         float valueWidth = ImGui::CalcTextSize("-00.0 dBr").x;
         ImGui::SetWindowFontScale(1.0f);
-        float rowWidth = ImGui::CalcTextSize("Pilot freq  00.000 kHz").x;
+        float rowWidth = ImGui::CalcTextSize("Pilot freq  00.0000 kHz").x;
         float labelWidth = ImGui::CalcTextSize("Deviation (1 s peak)").x;
         return std::max<float>(std::max<float>(valueWidth, rowWidth), labelWidth) + 8.0f * style::uiScale;
     }
@@ -820,6 +966,11 @@ private:
                                   "Includes the SDR's clock error (1 ppm = %.0f Hz here): calibrate it first",
                                   nominal / 1e6, nominal / 1e6);
             }
+            meterRow(width, "Carrier avg", normalCol, "%+.0f Hz", (tuned - nominal) + meas.carrierAvgHz);
+            if (ImGui::IsItemHovered()) {
+                int t = (int)meas.carrierAvgSeconds;
+                ImGui::SetTooltip("Average since the last reset or retune: %02d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60);
+            }
         }
         else {
             meterRow(width, "Carrier", dimCol, "--");
@@ -865,7 +1016,7 @@ private:
             float err = meas.pilotFreqHz - (float)MPX_PILOT_FREQ;
             float absErr = fabsf(err);
             meterRow(width, "Pilot freq", (absErr > MPX_PILOT_BAD_HZ) ? overCol : ((absErr > MPX_PILOT_WARN_HZ) ? warnCol : goodCol),
-                     "%.3f kHz", meas.pilotFreqHz / 1000.0f);
+                     "%.4f kHz", meas.pilotFreqHz / 1000.0f);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("19 kHz pilot frequency: %.2f Hz (%+.2f Hz)\n"
                                   "ITU-R BS.450: 19 kHz \xC2\xB1%.0f Hz. Red beyond \xC2\xB1%.0f Hz\n"
@@ -1036,9 +1187,10 @@ private:
         // Cursor readout
         ImVec2 mouse = ImGui::GetMousePos();
         if (hovered && haveSpectrum && mouse.x >= pMin.x && mouse.x <= pMax.x && mouse.y >= pMin.y && mouse.y <= pMax.y) {
-            double binHz = MPX_SAMPLERATE / (double)MPX_FFT_SIZE;
+            int bins = avgSpec.size();
+            double binHz = MPX_SAMPLERATE / (double)(2 * (bins - 1));
             double f = ((mouse.x - pMin.x) / pw) * span;
-            int bin = std::clamp<int>((int)std::round(f / binHz), 0, MPX_FFT_BINS - 1);
+            int bin = std::clamp<int>((int)std::round(f / binHz), 0, bins - 1);
             dl->AddLine(ImVec2(mouse.x, pMin.y), ImVec2(mouse.x, pMax.y), ImGui::GetColorU32(ImGuiCol_Text, 0.5f));
 
             ImGui::BeginTooltip();
@@ -1055,14 +1207,15 @@ private:
     // Fills tracePoints with one point per pixel column
     template <class F>
     void computeTrace(const std::vector<float>& spec, ImVec2 pMin, float pw, double span, F dbToY) {
-        double binHz = MPX_SAMPLERATE / (double)MPX_FFT_SIZE;
+        int bins = spec.size();
+        double binHz = MPX_SAMPLERATE / (double)(2 * (bins - 1));
         int width = (int)pw;
         tracePoints.resize(width + 1);
 
         // Show the highest bin within each pixel column so narrow carriers (pilot) never disappear
         for (int px = 0; px <= width; px++) {
-            int b0 = std::clamp<int>((int)((span * px / width) / binHz), 0, MPX_FFT_BINS - 1);
-            int b1 = std::clamp<int>((int)((span * (px + 1) / width) / binHz), b0, MPX_FFT_BINS - 1);
+            int b0 = std::clamp<int>((int)((span * px / width) / binHz), 0, bins - 1);
+            int b1 = std::clamp<int>((int)((span * (px + 1) / width) / binHz), b0, bins - 1);
             float p = spec[b0];
             for (int b = b0 + 1; b < b1; b++) { p = std::max<float>(p, spec[b]); }
             tracePoints[px] = ImVec2(pMin.x + px, dbToY(toDB(p)));
@@ -1093,7 +1246,17 @@ private:
     std::string followName = "Radio";
     double bandwidth = MPX_DEFAULT_BANDWIDTH;
     bool showWindow = true;
-    int avgFrames = 10;
+    bool showScope = false;
+    bool scopeHold = false;
+    int scopeSignal = 0;
+    int scopeTime = 3;
+    int heldSignal = -1, heldTime = -1;
+    int scopePersist = 2;
+    MPXPhosphor phosphor;
+    std::vector<float> scopeData;
+    ImVec2 scopeMin, scopeMax;
+    int avgMs = 100;
+    int fftSizeIndex = 1;
     float maxFreq = 96.0f;
     float dbMin = -100.0f;
     float dbMax = 0.0f;
